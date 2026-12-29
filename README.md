@@ -116,6 +116,27 @@ Returns either a single dictionary if evaluation length is not set, or a list of
 - `is_valid` - result validity (i.e. whether or not valid_segment_ration >= 0.5).
 - (meta data fields) - the meta data fields if *include_meta* is set to True.
 
+#### Rolling windows
+
+By default, `reading.mpd()` uses non-overlapping segments. To reduce sensitivity to
+where the first segment starts, use `rolling=True` on the same reading:
+
+```python
+fixed = reading.mpd()
+rolling = reading.mpd(rolling=True)
+windows = reading.msd(rolling=True)  # one result per window
+```
+
+Each window spans `segment_length_mm` (100 mm by default) and advances by one
+resampled point. For example, at 0.5 mm spacing, 202 points give three complete
+windows of 200 points each. Each window is checked for dropouts and spikes and
+is assigned to the evaluation length containing its first raw sample. Only valid
+windows contribute to MPD. The same option is available on `reading.result()`.
+
+Rolling windows require evenly spaced resampled points, a segment length that
+spans a whole number of samples (at least two), and at least one complete
+window. They cannot be combined with explicit `segment_bins`.
+
 ### Bulk processing
 
 In order to provide efficient processing the Python *multiprocessing* module is used to process batches of valid data files meeting the CAPTIF in-house *texture* file format. The processing function can be imported using `from captif_slp import process_files`.
