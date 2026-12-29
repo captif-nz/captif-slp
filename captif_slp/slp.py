@@ -3,11 +3,13 @@ import numpy as np
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.signal import sosfiltfilt
 
 from .signal import build_highpass_filter, build_lowpass_filter
 from .structures import FileStructure
 
+MAX_SPIKE_RATIO = 0.05
 PLATE_THRESHOLD = 30  # Height values above PLATE_THRESHOLD are treated as a plate.
 PLATE_BUFFER = 2  # Buffer added/subtracted from the plate location.
 
@@ -53,7 +55,7 @@ class Segment:
         """
         if self.dropout_ratio > (self.allowed_dropout_percent / 100):
             return False
-        if self.spike_ratio > 0.05:
+        if self.spike_ratio > MAX_SPIKE_RATIO:
             return False
         # TODO: check start/end dropout correction does not exceed 5 mm
         return True
@@ -223,8 +225,66 @@ class Reading:
             )
         return segments_
 
-    def msd(self) -> List[dict]:
-        """Mean segment depths (MSD) for the segments making up the profile."""
+    def _rolling_msd(self) -> pd.DataFrame:
+        """Advance one resampled point at a time, keeping only full windows."""
+        if self.segment_bins is not None or self.segment_length_mm is None:
+            raise ValueError(
+                "Rolling windows require segment_length_mm, not segment_bins"
+            )
+
+        spacing = self.resampled_sample_spacing_mm
+        width = round(self.segment_length_mm / spacing)
+        if width < 2 or not np.isclose(width * spacing, self.segment_length_mm):
+            raise ValueError(
+                "A rolling window must span a whole number of samples (at least two)"
+            )
+        if len(self.resampled_trace) < width:
+            raise ValueError(
+                "The trace must contain at least one complete rolling window"
+            )
+        if not np.allclose(np.diff(self.resampled_trace.index), spacing):
+            raise ValueError(
+                "Rolling windows require uniformly spaced resampled points"
+            )
+
+        # Resampling groups raw points by the right edge of each bin. Keep
+        # those same points for the dropout check, including the first point.
+        ends = self.trace.index.searchsorted(self.resampled_trace.index, side="right")
+        edges = np.concatenate(([0], ends))
+
+        dropouts = np.concatenate(([0], self.trace["dropout"].to_numpy().cumsum()))
+        starts, stops = edges[:-width], edges[width:]
+        dropout_ratio = (dropouts[stops] - dropouts[starts]) / (stops - starts)
+        spikes = sliding_window_view(self.resampled_trace["spike"].to_numpy(), width)
+        valid = (dropout_ratio <= self.allowed_dropout_percent / 100) & (
+            spikes.mean(axis=1) <= MAX_SPIKE_RATIO
+        )
+
+        heights = self.resampled_trace["relative_height_mm"].to_numpy()
+        windows = sliding_window_view(heights, width)
+        positions = None
+        if self.evaluation_length_m is None:
+            depths = _rolling_spot_depths(windows, spacing, self.divide_segments)
+        else:
+            depths = _segment_depths(windows, self.divide_segments)
+            positions = [
+                calculate_evaluation_length_position(x, self.evaluation_length_m)
+                for x in self.trace.index[starts]
+            ]
+
+        return pd.DataFrame(
+            {
+                "segment_no": np.arange(len(windows)),
+                "msd": depths,
+                "valid": valid,
+                "evaluation_length_position_m": positions,
+            }
+        )
+
+    def msd(self, *, rolling: bool = False) -> List[dict]:
+        """Mean segment depths (MSD) for fixed segments or rolling windows."""
+        if rolling:
+            return self._rolling_msd().to_dict("records")
         results = []
         for ss in self.segments:
             results.append(
@@ -237,9 +297,14 @@ class Reading:
             )
         return results
 
-    def mpd(self, include_meta: bool = False) -> Union[dict, pd.DataFrame]:
-        """Mean profile depth (MPD) results for each evaluation length."""
-        df = pd.DataFrame.from_records(self.msd())
+    def mpd(
+        self, include_meta: bool = False, *, rolling: bool = False
+    ) -> Union[dict, pd.DataFrame]:
+        """Mean profile depth (MPD) for each evaluation length.
+
+        Set rolling=True to advance a full segment by one resampled point at a time.
+        """
+        df = self._rolling_msd() if rolling else pd.DataFrame.from_records(self.msd())
         results = []
         for distance_m, gg in df.groupby("evaluation_length_position_m", dropna=False):
             valid_segments = gg["valid"].sum()
@@ -259,14 +324,16 @@ class Reading:
 
         return results[0] if len(results) == 1 else pd.DataFrame(results)
 
-    def result(self) -> Tuple[Union[dict, pd.DataFrame], List[dict]]:
+    def result(
+        self, *, rolling: bool = False
+    ) -> Tuple[Union[dict, pd.DataFrame], List[dict]]:
         """
         Returns the Mean profile depth (MPD) results for each evaluation length as either
         a dict (if no evaluation length) or a DataFrame (if evaluation length provided),
         and the resampled trace as a list of dicts.
         """
         return (
-            self.mpd(include_meta=True),
+            self.mpd(include_meta=True, rolling=rolling),
             self.resampled_trace.reset_index()[
                 ["distance_mm", "relative_height_mm"]
             ].to_dict("records"),
@@ -508,17 +575,31 @@ def calculate_msd(
     float
         The mean segment depth (MSD) in millimetres.
     """
-    if not divide_segment:
-        return (
-            trace["relative_height_mm"].values.max()
-            - trace["relative_height_mm"].values.mean()
-        )
-    relative_height_mm = trace["relative_height_mm"].values
-    n_samples = len(relative_height_mm)
-    i_midpoint = n_samples >> 1
-    peak1 = relative_height_mm[:i_midpoint].max()
-    peak2 = relative_height_mm[i_midpoint:].max()
-    return ((peak1 + peak2) / 2) - relative_height_mm.mean()
+    return _segment_depths(trace["relative_height_mm"].to_numpy(), divide_segment)
+
+
+def _segment_depths(heights: np.ndarray, divide_segment: bool):
+    """Calculate one MSD per row, or a scalar for a single segment."""
+    if divide_segment:
+        mid = heights.shape[-1] // 2
+        peak = (heights[..., :mid].max(axis=-1) + heights[..., mid:].max(axis=-1)) / 2
+    else:
+        peak = heights.max(axis=-1)
+    return peak - heights.mean(axis=-1)
+
+
+def _rolling_spot_depths(windows, spacing, divide_segment):
+    # All windows share the same relative distances. Fit each slope independently
+    # in batches so the corrected heights never require a copy of every window.
+    x = np.arange(windows.shape[1]) * spacing
+    depths = np.empty(len(windows))
+    batch_size = 1024
+    for start in range(0, len(windows), batch_size):
+        batch = windows[start : start + batch_size]
+        slope, offset = np.polyfit(x, batch.T, deg=1)
+        corrected = (batch - (slope[:, None] * x + offset[:, None])).round(6)
+        depths[start : start + len(batch)] = _segment_depths(corrected, divide_segment)
+    return depths
 
 
 def calculate_evaluation_length_position(
